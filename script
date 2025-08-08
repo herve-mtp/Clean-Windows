@@ -1,0 +1,279 @@
+<#
+    Script : clean-windows.ps1
+    Compatibilité : Windows Server / Windows 10 / 11
+    Auteur : herve-mtp
+#>
+
+<#
+.SYNOPSIS
+    Script de nettoyage système.
+.DESCRIPTION
+    Nettoie les fichiers temporaires, journaux, cache Windows Update, corbeille, etc.
+    Prépare une image Windows propre pour la duplication par exemple.
+.NOTES
+    Exécuter en tant qu'administrateur.
+#>
+
+param(
+    [string]$LogPath = "C:\Clean-Windows\clean-Windows.log"
+)
+
+# 🔐 Vérifier les droits administrateur
+if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host "🚫 Ce script doit être exécuté en tant qu'administrateur." -ForegroundColor Red
+    exit
+}
+
+# 📁 Créer le dossier de log si nécessaire
+$LogDir = Split-Path $LogPath
+if (-not (Test-Path $LogDir)) {
+    New-Item -Path $LogDir -ItemType Directory -Force | Out-Null
+}
+
+# 📝 Fonction de log
+function Log {
+    param (
+        [string]$Message,
+        [string]$Color = "White"
+    )
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $entry = "$timestamp - $Message"
+    Add-Content -Path $LogPath -Value $entry
+    Write-Host $Message -ForegroundColor $Color
+}
+
+# 🧽 Début du nettoyage
+Log "`n====== DÉBUT DU NETTOYAGE SYSTÈME ======" Cyan
+
+# --- MODULE 2 : Nettoyage fichiers temporaires et récents ---
+Log "`n🧽 Nettoyage des fichiers temporaires, récents, prefetch, jump lists..."
+
+$tempPaths = @(
+    "$env:SystemRoot\Temp",
+    "$env:TEMP",
+    "$env:TMP",
+    "$env:SystemRoot\Prefetch"
+)
+
+# Ajouter les chemins des utilisateurs
+Get-ChildItem "C:\Users" -Directory -Force | ForEach-Object {
+    $tempPaths += "$($_.FullName)\AppData\Local\Temp"
+    $tempPaths += "$($_.FullName)\AppData\Roaming\Microsoft\Windows\Recent"
+    $tempPaths += "$($_.FullName)\AppData\Roaming\Microsoft\Windows\Recent\AutomaticDestinations"
+    $tempPaths += "$($_.FullName)\AppData\Roaming\Microsoft\Windows\Recent\CustomDestinations"
+}
+
+foreach ($path in $tempPaths | Sort-Object -Unique) {
+    if (Test-Path $path) {
+        Log "🧹 Nettoyage : $path"
+        try {
+            Remove-Item "$path\*" -Recurse -Force -ErrorAction SilentlyContinue
+            Log "✅ Nettoyage réussi : $path" Green
+        } catch {
+            Log "❌ Erreur nettoyage : $path - $_" Red
+        }
+    }
+}
+
+
+# --- MODULE 3 : Vidage de la corbeille (corrigé) ---
+Log "`n🗑️ Vidage de la corbeille (tous utilisateurs)..."
+
+try {
+    Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+    Log "✅ Corbeille utilisateur vidée." Green
+} catch {
+    Log "❌ Échec vidage corbeille utilisateur : $_" Red
+}
+
+# Corbeilles systèmes ($Recycle.Bin sur chaque volume racine)
+$drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 }
+foreach ($drive in $drives) {
+    $recycleBinPath = "$($drive.Root)\$Recycle.Bin"
+    if (Test-Path $recycleBinPath) {
+        try {
+            Remove-Item "$recycleBinPath\*" -Recurse -Force -ErrorAction SilentlyContinue
+            Log "✅ Corbeille système vidée sur $($drive.Name)" Green
+        } catch {
+            Log "❌ Erreur suppression $Recycle.Bin sur $($drive.Name) : $_" Red
+        }
+    }
+}
+
+
+
+# --- MODULE 4 : Nettoyage des journaux d'événements ---
+Log "`n🧾 Nettoyage des journaux d’événements..."
+
+$logs = wevtutil el
+foreach ($logName in $logs) {
+    try {
+        wevtutil cl "$logName"
+        Log "✅ Effacé : $logName" Green
+    } catch {
+        Log "⚠️ Impossible d'effacer : $logName - $_" Yellow
+    }
+}
+
+
+# --- MODULE 5 : Suppression du cache Windows Update ---
+$wuPath = "C:\Windows\SoftwareDistribution\Download"
+Log "`n📦 Suppression du cache Windows Update..."
+
+try {
+    Stop-Service -Name wuauserv -Force -ErrorAction SilentlyContinue
+    Log "🛑 Service Windows Update arrêté." Yellow
+    Remove-Item "$wuPath\*" -Recurse -Force -ErrorAction SilentlyContinue
+    Log "✅ Cache Windows Update vidé." Green
+    Start-Service -Name wuauserv -ErrorAction SilentlyContinue
+    Log "▶️ Service Windows Update redémarré." Yellow
+} catch {
+    Log "❌ Erreur suppression cache Windows Update : $_" Red
+}
+
+
+# --- MODULE 6A : Nettoyage via cleanmgr ---
+if (Get-Command cleanmgr.exe -ErrorAction SilentlyContinue) {
+    Log "`n🧼 Exécution de cleanmgr (mode silencieux)..."
+    try {
+        cleanmgr /sageset:1 | Out-Null
+        cleanmgr /sagerun:1 | Out-Null
+        Log "✅ cleanmgr exécuté." Green
+    } catch {
+        Log "❌ Erreur cleanmgr : $_" Red
+    }
+} else {
+    Log "⚠️ cleanmgr.exe non disponible sur ce système." Yellow
+}
+
+
+
+# --- MODULE 6B : Nettoyage des composants système (WinSxS) ---
+Log "`n🧹 Nettoyage des composants système (WinSxS)... Cela peut prendre plusieurs minutes, soyez patient..." Yellow
+try {
+    $dismOutput = dism.exe /Online /Cleanup-Image /StartComponentCleanup /ResetBase
+    Log "✅ DISM terminé. Composants nettoyés." Green
+} catch {
+    Log "❌ Erreur DISM nettoyage WinSxS : $_" Red
+}
+
+
+
+# --- MODULE 6C : Lancement de Storage Sense (Windows 10/11) ---
+Log "`n💾 Lancement de Storage Sense si disponible..."
+try {
+    Start-Process "ms-settings:storagesense" -ErrorAction SilentlyContinue
+    Log "✅ Storage Sense lancé (paramètres ouverts)." Green
+} catch {
+    Log "⚠️ Impossible de lancer Storage Sense automatiquement : $_" Yellow
+}
+
+
+
+# --- MODULE 7 : Nettoyage des caches navigateurs ---
+Log "`n🌐 Nettoyage des caches navigateurs..."
+
+Get-ChildItem "C:\Users" -Directory -Force | ForEach-Object {
+    $userProfile = $_.FullName
+
+    # Google Chrome
+    $chromeCache = "$userProfile\AppData\Local\Google\Chrome\User Data\Default\Cache"
+    if (Test-Path $chromeCache) {
+        try {
+            Remove-Item "$chromeCache\*" -Recurse -Force -ErrorAction SilentlyContinue
+            Log "✅ Cache Chrome vidé pour $userProfile" Green
+        } catch {
+            Log "❌ Chrome (cache) : $_" Red
+        }
+    }
+
+    # Microsoft Edge
+    $edgeCache = "$userProfile\AppData\Local\Microsoft\Edge\User Data\Default\Cache"
+    if (Test-Path $edgeCache) {
+        try {
+            Remove-Item "$edgeCache\*" -Recurse -Force -ErrorAction SilentlyContinue
+            Log "✅ Cache Edge vidé pour $userProfile" Green
+        } catch {
+            Log "❌ Edge (cache) : $_" Red
+        }
+    }
+
+    # Firefox
+    $firefoxPath = "$userProfile\AppData\Roaming\Mozilla\Firefox\Profiles"
+    if (Test-Path $firefoxPath) {
+        Get-ChildItem $firefoxPath -Directory | ForEach-Object {
+            $ffCache = "$($_.FullName)\cache2"
+            if (Test-Path $ffCache) {
+                try {
+                    Remove-Item "$ffCache\*" -Recurse -Force -ErrorAction SilentlyContinue
+                    Log "✅ Cache Firefox vidé pour $userProfile" Green
+                } catch {
+                    Log "❌ Firefox (cache) : $_" Red
+                }
+            }
+        }
+    }
+
+    # Internet Explorer
+    $ieCache = "$userProfile\AppData\Local\Microsoft\Windows\INetCache"
+    if (Test-Path $ieCache) {
+        try {
+            Remove-Item "$ieCache\*" -Recurse -Force -ErrorAction SilentlyContinue
+            Log "✅ Cache IE vidé pour $userProfile" Green
+        } catch {
+            Log "❌ IE (cache) : $_" Red
+        }
+    }
+}
+
+
+
+# --- MODULE 8A : Nettoyage des logs Windows Defender ---
+Log "`n🛡️ Nettoyage des logs Windows Defender..."
+
+$defenderPaths = @(
+    "$env:ProgramData\Microsoft\Windows Defender\Scans\History\Service",
+    "$env:ProgramData\Microsoft\Windows Defender\Scans\History\Results",
+    "$env:ProgramData\Microsoft\Windows Defender\Support"
+)
+
+foreach ($path in $defenderPaths) {
+    if (Test-Path $path) {
+        try {
+            Remove-Item "$path\*" -Recurse -Force -ErrorAction SilentlyContinue
+            Log "✅ Logs Defender supprimés : $path" Green
+        } catch {
+            Log "❌ Erreur suppression Defender logs : $_" Red
+        }
+    }
+}
+
+
+# --- MODULE 8B : Nettoyage du cache Microsoft Store ---
+Log "`n🏬 Nettoyage du cache Microsoft Store..."
+
+$storeCache = "$env:LOCALAPPDATA\Packages\Microsoft.WindowsStore_8wekyb3d8bbwe\LocalCache"
+if (Test-Path $storeCache) {
+    try {
+        Remove-Item "$storeCache\*" -Recurse -Force -ErrorAction SilentlyContinue
+        Log "✅ Cache Microsoft Store vidé." Green
+    } catch {
+        Log "❌ Erreur suppression cache Store : $_" Red
+    }
+}
+
+
+
+# --- MODULE 9 : Résumé & Fin ---
+Log "`n✅ NETTOYAGE TERMINÉ - SYSTÈME OPTIMISÉ AVEC SUCCÈS ✅" Cyan
+
+# Optionnel : afficher la taille du fichier log
+if (Test-Path $LogPath) {
+    $logSizeMB = [math]::Round((Get-Item $LogPath).Length / 1MB, 2)
+    Log "📄 Fichier log : $LogPath (${logSizeMB}MB)" Gray
+}
+
+# Ajout possible : Pause finale ou fermeture automatique
+Log "💡 Tu peux maintenant fermer cette fenêtre ou redémarrer le système." DarkGray
+
+
